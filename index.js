@@ -896,7 +896,201 @@ app.get("/track", async (req, res) => {
     return res.redirect(302, "https://open.spotify.com");
   }
 });
+// ==========================================
+// PLAYER PAGE (suara via preview iTunes)
+// ==========================================
 
+const previewCache = new Map();
+const PREVIEW_CACHE_MAX = 100;
+
+const norm = (s) =>
+  String(s || "")
+    .toLowerCase()
+    .replace(/\(.*?\)|\[.*?\]/g, "") // buang "(feat. ...)" / "[Remastered]"
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+async function findPreview(track) {
+  if (!track?.id || track.type === "episode") return "";
+  if (previewCache.has(track.id)) return previewCache.get(track.id);
+
+  let url = "";
+  try {
+    const artist = track.artists?.[0]?.name || "";
+    const params = new URLSearchParams({
+      term: `${track.name} ${artist}`,
+      media: "music",
+      entity: "song",
+      limit: "10",
+    });
+
+    const res = await fetch(`https://itunes.apple.com/search?${params}`, {
+      signal: AbortSignal.timeout(4000),
+    });
+
+    if (res.ok) {
+      const { results = [] } = await res.json();
+      const wantTitle = norm(track.name);
+      const wantArtist = norm(artist);
+
+      const withAudio = results.filter((r) => r.previewUrl);
+      const best =
+        withAudio.find(
+          (r) =>
+            norm(r.trackName) === wantTitle &&
+            norm(r.artistName).includes(wantArtist)
+        ) ||
+        withAudio.find(
+          (r) =>
+            norm(r.trackName).includes(wantTitle) &&
+            norm(r.artistName).includes(wantArtist)
+        );
+
+      url = best?.previewUrl || "";
+    }
+  } catch (error) {
+    console.error("Preview Error:", error.message);
+  }
+
+  if (previewCache.size >= PREVIEW_CACHE_MAX) {
+    previewCache.delete(previewCache.keys().next().value);
+  }
+  previewCache.set(track.id, url);
+  return url;
+}
+
+app.get("/player/current", async (req, res) => {
+  try {
+    const np = await getNowPlaying();
+    const t = np.track;
+    res.setHeader("Cache-Control", "no-cache");
+    res.json({
+      state: np.state,
+      id: t?.id || null,
+      title: t?.name || "",
+      artist: (t?.artists || []).map((a) => a.name).join(", "),
+      cover: coverUrlOf(t),
+      link: t?.external_urls?.spotify || "https://open.spotify.com",
+      preview: await findPreview(t),
+    });
+  } catch (error) {
+    console.error("Player Current Error:", error.message);
+    res.status(500).json({ state: "error", id: null, preview: "" });
+  }
+});
+
+app.get("/player", (req, res) => {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache");
+  res.send(`<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spotify Player</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{display:flex;align-items:center;justify-content:center;
+       background:#101010;font-family:${FONT};color:#fff;overflow:hidden}
+  .bg{position:fixed;inset:-60px;background:#101010 center/cover;
+      filter:blur(50px) brightness(.4);z-index:-1;transition:background-image .6s}
+  .card{width:min(380px,92vw);text-align:center}
+  .cover{width:100%;aspect-ratio:1;border-radius:16px;background:#222 center/cover;
+         box-shadow:0 20px 50px rgba(0,0,0,.6)}
+  h1{font-size:22px;margin:22px 0 4px;line-height:1.25}
+  .artist{opacity:.7;font-size:15px;margin:0}
+  .bar{height:4px;border-radius:2px;background:rgba(255,255,255,.2);margin:24px 0 8px;overflow:hidden}
+  .bar i{display:block;height:100%;width:0;background:#1ED760}
+  .time{display:flex;justify-content:space-between;font-size:11px;opacity:.6}
+  button{margin-top:18px;width:64px;height:64px;border-radius:50%;border:0;
+         background:#fff;color:#101010;font-size:26px;cursor:pointer}
+  button:disabled{opacity:.35;cursor:default}
+  .note{font-size:12px;opacity:.55;margin-top:18px;min-height:16px}
+  a{color:#1ED760;text-decoration:none}
+</style>
+</head>
+<body>
+<div class="bg" id="bg"></div>
+<div class="card">
+  <div class="cover" id="cover"></div>
+  <h1 id="title">Memuat…</h1>
+  <p class="artist" id="artist"></p>
+  <div class="bar"><i id="fill"></i></div>
+  <div class="time"><span id="cur">0:00</span><span id="dur">0:30</span></div>
+  <button id="btn" disabled aria-label="Play">▶</button>
+  <div class="note" id="note"></div>
+</div>
+<audio id="au" preload="auto"></audio>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const au = $("au");
+  let currentId = null;
+  let userStarted = false; // browser hanya izinkan suara setelah klik pertama
+
+  const fmt = (s) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+
+  function render(d) {
+    $("title").textContent = d.title || "Nothing playing";
+    $("artist").textContent = d.artist || "Putar sesuatu di Spotify";
+    const img = d.cover ? "url('" + d.cover + "')" : "none";
+    $("cover").style.backgroundImage = img;
+    $("bg").style.backgroundImage = img;
+    document.title = d.title || "Spotify Player";
+
+    if (d.preview) {
+      $("note").innerHTML = 'Cuplikan 30 detik · <a href="' + d.link + '" target="_blank" rel="noopener">buka di Spotify</a>';
+    } else {
+      $("note").innerHTML = d.id
+        ? 'Cuplikan tidak tersedia · <a href="' + d.link + '" target="_blank" rel="noopener">buka di Spotify</a>'
+        : "";
+    }
+    $("btn").disabled = !d.preview;
+  }
+
+  function load(d) {
+    au.pause();
+    au.src = d.preview || "";
+    $("fill").style.width = "0";
+    $("cur").textContent = "0:00";
+    $("btn").textContent = "▶";
+    if (d.preview && userStarted) au.play().catch(() => {});
+  }
+
+  async function poll() {
+    try {
+      const d = await (await fetch("/player/current", { cache: "no-store" })).json();
+      if (d.id !== currentId) {
+        currentId = d.id;
+        render(d);
+        load(d);
+      }
+    } catch {}
+  }
+
+  $("btn").onclick = () => {
+    userStarted = true;
+    if (au.paused) au.play().catch(() => {});
+    else au.pause();
+  };
+
+  au.onplay = () => ($("btn").textContent = "❚❚");
+  au.onpause = () => ($("btn").textContent = "▶");
+  au.onended = () => { $("btn").textContent = "▶"; $("fill").style.width = "100%"; };
+  au.onloadedmetadata = () => ($("dur").textContent = fmt(au.duration || 30));
+  au.ontimeupdate = () => {
+    if (!au.duration) return;
+    $("fill").style.width = (au.currentTime / au.duration) * 100 + "%";
+    $("cur").textContent = fmt(au.currentTime);
+  };
+
+  poll();
+  setInterval(poll, 10000);
+</script>
+</body>
+</html>`);
+});
 // ==========================================
 // HOME ROUTE
 // ==========================================
